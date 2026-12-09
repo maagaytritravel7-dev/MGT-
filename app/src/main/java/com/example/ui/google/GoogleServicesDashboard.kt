@@ -172,7 +172,7 @@ fun GoogleServicesDashboardSection(
                     )
                 }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                 Button(
                     onClick = { viewModel.performManualBackup(backupTier) },
                     enabled = !googleBusy,
@@ -181,9 +181,20 @@ fun GoogleServicesDashboardSection(
                         .testTag("drive_backup_now_button"),
                     shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = BrandBlue),
-                    contentPadding = PaddingValues(horizontal = 8.dp)
+                    contentPadding = PaddingValues(horizontal = 4.dp)
                 ) {
-                    Text("Backup Now", fontSize = 12.sp, maxLines = 1)
+                    Text("Backup Now", fontSize = 11.sp, maxLines = 1)
+                }
+                FilledTonalButton(
+                    onClick = { viewModel.uploadDailyExcelToDrive() },
+                    enabled = !googleBusy && driveConnected,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("drive_save_excel_button"),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 4.dp)
+                ) {
+                    Text("Save Excel", fontSize = 11.sp, maxLines = 1)
                 }
                 FilledTonalButton(
                     onClick = { viewModel.syncAllDriveRecordsNow() },
@@ -192,17 +203,17 @@ fun GoogleServicesDashboardSection(
                         .weight(1f)
                         .testTag("drive_sync_now_button"),
                     shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 8.dp)
+                    contentPadding = PaddingValues(horizontal = 4.dp)
                 ) {
-                    Text("Sync Now", fontSize = 12.sp, maxLines = 1)
+                    Text("Sync All", fontSize = 11.sp, maxLines = 1)
                 }
-                OutlinedButton(
+            }
+            Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
+                TextButton(
                     onClick = { openExternalUrl(context, "https://drive.google.com") },
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 8.dp)
+                    contentPadding = PaddingValues(horizontal = 4.dp)
                 ) {
-                    Text("Open Drive", fontSize = 12.sp, maxLines = 1)
+                    Text("Open Google Drive", fontSize = 12.sp, color = BrandBlue)
                 }
             }
         }
