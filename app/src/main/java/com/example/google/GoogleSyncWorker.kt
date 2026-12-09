@@ -70,22 +70,22 @@ class GoogleSyncWorker(
             for (task in pendingTasks) {
                 when (task.operation) {
                     OP_UPLOAD_EXCEL -> {
-                        if (!GoogleWorkspacePrefs.isServiceEnabled(applicationContext, GoogleServiceType.DRIVE) ||
-                            driveToken.isNullOrBlank()
-                        ) continue
+                        if (!GoogleWorkspacePrefs.isServiceEnabled(applicationContext, GoogleServiceType.DRIVE)) continue
                         val dateIso = task.targetId
                         val dateBookings = allBookings.filter { it.journeyDate == dateIso }
                         val loc = ExcelGenerator.resolveDailyLocation(dateIso)
                         val xlsxFile = ExcelGenerator.generateDailyBookingsXlsx(applicationContext, dateIso, dateBookings)
                         val segments = listOf("MG TRAVELS", "Booking Records", loc.year, loc.monthName)
-                        val res = GoogleWorkspaceService.uploadOrUpdateDriveFile(
-                            accessToken = driveToken,
-                            folderSegments = segments,
-                            fileName = loc.fileName,
-                            mimeType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                            bytes = xlsxFile.readBytes(),
-                            updateExistingByName = true
-                        )
+                        val res = executeWithRefresh(GoogleServiceType.DRIVE) { freshToken ->
+                            GoogleWorkspaceService.uploadOrUpdateDriveFile(
+                                accessToken = freshToken,
+                                folderSegments = segments,
+                                fileName = loc.fileName,
+                                mimeType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                bytes = xlsxFile.readBytes(),
+                                updateExistingByName = true
+                            )
+                        } ?: continue
                         if (res.isSuccess) {
                             repo.removeSyncTask(task.dedupKey)
                             GoogleWorkspacePrefs.setTimestamp(applicationContext, "last_excel_upload", System.currentTimeMillis())
@@ -103,9 +103,7 @@ class GoogleSyncWorker(
                     }
 
                     OP_BACKUP -> {
-                        if (!GoogleWorkspacePrefs.isServiceEnabled(applicationContext, GoogleServiceType.DRIVE) ||
-                            driveToken.isNullOrBlank()
-                        ) continue
+                        if (!GoogleWorkspacePrefs.isServiceEnabled(applicationContext, GoogleServiceType.DRIVE)) continue
                         val tier = task.targetId.ifBlank { "Daily" }
                         val payload = JSONObject().apply {
                             put("app", "MG TRAVELS")
@@ -143,14 +141,16 @@ class GoogleSyncWorker(
                         val localFile = File(localDir, fileName).apply { writeBytes(encrypted) }
 
                         val segments = listOf("MG TRAVELS", "Backup", "$tier Backup")
-                        val res = GoogleWorkspaceService.uploadOrUpdateDriveFile(
-                            accessToken = driveToken,
-                            folderSegments = segments,
-                            fileName = fileName,
-                            mimeType = "application/octet-stream",
-                            bytes = encrypted,
-                            updateExistingByName = false
-                        )
+                        val res = executeWithRefresh(GoogleServiceType.DRIVE) { freshToken ->
+                            GoogleWorkspaceService.uploadOrUpdateDriveFile(
+                                accessToken = freshToken,
+                                folderSegments = segments,
+                                fileName = fileName,
+                                mimeType = "application/octet-stream",
+                                bytes = encrypted,
+                                updateExistingByName = false
+                            )
+                        } ?: continue
                         if (res.isSuccess) {
                             repo.removeSyncTask(task.dedupKey)
                             GoogleWorkspacePrefs.setTimestamp(applicationContext, "last_backup", System.currentTimeMillis())
@@ -179,19 +179,19 @@ class GoogleSyncWorker(
                     }
 
                     OP_UPSERT_EVENT -> {
-                        if (!GoogleWorkspacePrefs.isServiceEnabled(applicationContext, GoogleServiceType.CALENDAR) ||
-                            calendarToken.isNullOrBlank()
-                        ) continue
+                        if (!GoogleWorkspacePrefs.isServiceEnabled(applicationContext, GoogleServiceType.CALENDAR)) continue
                         val booking = allBookings.firstOrNull { it.id == task.targetId }
                         if (booking == null) {
                             repo.removeSyncTask(task.dedupKey)
                             continue
                         }
-                        val res = GoogleWorkspaceService.upsertBookingCalendarEvent(
-                            accessToken = calendarToken,
-                            booking = booking,
-                            reminderMinutes = reminderMinutes
-                        )
+                        val res = executeWithRefresh(GoogleServiceType.CALENDAR) { freshToken ->
+                            GoogleWorkspaceService.upsertBookingCalendarEvent(
+                                accessToken = freshToken,
+                                booking = booking,
+                                reminderMinutes = reminderMinutes
+                            )
+                        } ?: continue
                         if (res.isSuccess) {
                             val eventId = res.getOrDefault("")
                             repo.updateBooking(booking.copy(googleCalendarEventId = eventId))
@@ -211,20 +211,20 @@ class GoogleSyncWorker(
                     }
 
                     OP_CANCEL_EVENT -> {
-                        if (!GoogleWorkspacePrefs.isServiceEnabled(applicationContext, GoogleServiceType.CALENDAR) ||
-                            calendarToken.isNullOrBlank()
-                        ) continue
+                        if (!GoogleWorkspacePrefs.isServiceEnabled(applicationContext, GoogleServiceType.CALENDAR)) continue
                         val booking = allBookings.firstOrNull { it.id == task.targetId }
                         if (booking == null) {
                             repo.removeSyncTask(task.dedupKey)
                             continue
                         }
-                        val res = GoogleWorkspaceService.cancelOrDeleteBookingCalendarEvent(
-                            accessToken = calendarToken,
-                            booking = booking,
-                            deleteEvent = deleteOnCancel,
-                            reminderMinutes = reminderMinutes
-                        )
+                        val res = executeWithRefresh(GoogleServiceType.CALENDAR) { freshToken ->
+                            GoogleWorkspaceService.cancelOrDeleteBookingCalendarEvent(
+                                accessToken = freshToken,
+                                booking = booking,
+                                deleteEvent = deleteOnCancel,
+                                reminderMinutes = reminderMinutes
+                            )
+                        } ?: continue
                         if (res.isSuccess) {
                             repo.updateBooking(booking.copy(googleCalendarEventId = res.getOrDefault("")))
                             repo.removeSyncTask(task.dedupKey)
@@ -251,6 +251,26 @@ class GoogleSyncWorker(
         }
     }
 
+    private suspend fun <T> executeWithRefresh(
+        service: GoogleServiceType,
+        block: suspend (String) -> kotlin.Result<T>
+    ): kotlin.Result<T>? {
+        val token = GoogleWorkspacePrefs.getToken(applicationContext, service)
+        if (token.isNullOrBlank()) return null
+        val first = block(token)
+        val apiErr = first.exceptionOrNull() as? GoogleApiException
+        if (apiErr?.errorKind == GoogleApiErrorKind.AUTH_EXPIRED) {
+            val email = GoogleWorkspacePrefs.getConnectedEmail(applicationContext).ifBlank { null }
+            val refreshed = GoogleAuthRuntime.trySilentTokenRefresh(applicationContext, service, token, email)
+            val freshToken = refreshed.getOrNull()
+            if (!freshToken.isNullOrBlank()) {
+                GoogleWorkspacePrefs.saveToken(applicationContext, service, freshToken)
+                return block(freshToken)
+            }
+        }
+        return first
+    }
+
     private suspend fun handleFailure(
         repo: Repository,
         task: SyncQueueEntity,
@@ -263,6 +283,7 @@ class GoogleSyncWorker(
         }
         if (apiErr?.errorKind == GoogleApiErrorKind.AUTH_EXPIRED) {
             GoogleWorkspacePrefs.saveToken(applicationContext, apiErr.service, null)
+            GoogleWorkspacePrefs.setServiceEnabled(applicationContext, apiErr.service, false)
         }
         val msg = error?.localizedMessage ?: "Sync error"
         repo.enqueueSyncTask(

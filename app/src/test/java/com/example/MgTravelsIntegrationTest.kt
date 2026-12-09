@@ -7,10 +7,23 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.data.AppDatabase
 import com.example.data.BookingEntity
 import com.example.data.SyncQueueEntity
+import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialCustomException
+import androidx.credentials.exceptions.GetCredentialUnsupportedException
+import androidx.credentials.exceptions.NoCredentialException
 import com.example.google.BackupCrypto
 import com.example.google.GoogleApiErrorKind
 import com.example.google.GoogleApiException
+import com.example.google.GoogleAuthDiagnostics
+import com.example.google.GoogleAuthErrorCategory
+import com.example.google.GoogleServiceType
+import com.example.google.GoogleWorkspacePrefs
 import com.example.google.GoogleWorkspaceService
+import com.google.android.gms.auth.api.signin.GoogleSignInStatusCodes
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
+import com.google.android.gms.common.api.Status
+import com.google.android.libraries.identity.googleid.GoogleIdTokenParsingException
 import com.example.maps.GeocodingAndRoutingService
 import com.example.maps.GpsFetchResult
 import com.example.maps.GpsLocationHelper
@@ -463,6 +476,97 @@ class MgTravelsIntegrationTest {
         )
         assertTrue(osmRouteUrl.startsWith("https://www.openstreetmap.org/directions?"))
         assertTrue(osmRouteUrl.contains("fossgis_osrm_car"))
+    }
+
+    @Test
+    fun `google auth diagnostics classifies every failure category distinctly and validates web client id`() {
+        // Web Client ID validation
+        assertNull(GoogleAuthDiagnostics.validateWebClientId(null))
+        assertNull(GoogleAuthDiagnostics.validateWebClientId(""))
+        assertNull(GoogleAuthDiagnostics.validateWebClientId("YOUR_WEB_CLIENT_ID.apps.googleusercontent.com"))
+        assertNull(GoogleAuthDiagnostics.validateWebClientId("12345-not-google"))
+        assertEquals(
+            "336649656228-e6nrjrqtic22tak79etd88hiqordm1ld.apps.googleusercontent.com",
+            GoogleAuthDiagnostics.validateWebClientId(" 336649656228-e6nrjrqtic22tak79etd88hiqordm1ld.apps.googleusercontent.com ")
+        )
+
+        // ApiException status code classifications
+        assertEquals(
+            GoogleAuthErrorCategory.USER_CANCELLED,
+            GoogleAuthDiagnostics.classifyApiException("Test", ApiException(Status(CommonStatusCodes.CANCELED))).category
+        )
+        assertEquals(
+            GoogleAuthErrorCategory.DEVELOPER_CONFIG_ERROR,
+            GoogleAuthDiagnostics.classifyApiException("Test", ApiException(Status(CommonStatusCodes.DEVELOPER_ERROR))).category
+        )
+        assertEquals(
+            GoogleAuthErrorCategory.INVALID_OAUTH_CLIENT,
+            GoogleAuthDiagnostics.classifyApiException("Test", ApiException(Status(GoogleSignInStatusCodes.SIGN_IN_FAILED))).category
+        )
+        assertEquals(
+            GoogleAuthErrorCategory.NETWORK_ERROR,
+            GoogleAuthDiagnostics.classifyApiException("Test", ApiException(Status(CommonStatusCodes.NETWORK_ERROR))).category
+        )
+        assertEquals(
+            GoogleAuthErrorCategory.PLAY_SERVICES_MISSING,
+            GoogleAuthDiagnostics.classifyApiException("Test", ApiException(Status(CommonStatusCodes.SERVICE_VERSION_UPDATE_REQUIRED))).category
+        )
+        assertEquals(
+            GoogleAuthErrorCategory.PERMISSION_OR_AUTH_ERROR,
+            GoogleAuthDiagnostics.classifyApiException("Test", ApiException(Status(CommonStatusCodes.SIGN_IN_REQUIRED))).category
+        )
+
+        // CredentialManager exception classifications (never collapses developer errors into cancellation)
+        assertEquals(
+            GoogleAuthErrorCategory.USER_CANCELLED,
+            GoogleAuthDiagnostics.classifyCredentialException("Test", GetCredentialCancellationException("User pressed back")).category
+        )
+        assertEquals(
+            GoogleAuthErrorCategory.CREDENTIAL_MANAGER_FAILURE,
+            GoogleAuthDiagnostics.classifyCredentialException("Test", NoCredentialException("No account")).category
+        )
+        assertEquals(
+            GoogleAuthErrorCategory.PLAY_SERVICES_MISSING,
+            GoogleAuthDiagnostics.classifyCredentialException("Test", GetCredentialUnsupportedException("Unsupported")).category
+        )
+        assertEquals(
+            GoogleAuthErrorCategory.DEVELOPER_CONFIG_ERROR,
+            GoogleAuthDiagnostics.classifyCredentialException(
+                "Test",
+                GetCredentialCustomException("androidx.credentials.TYPE_CUSTOM", "Developer error 10: SHA mismatch")
+            ).category
+        )
+        assertEquals(
+            GoogleAuthErrorCategory.INVALID_OAUTH_CLIENT,
+            GoogleAuthDiagnostics.classifyThrowable("Test", GoogleIdTokenParsingException(IllegalArgumentException("malformed"))).category
+        )
+    }
+
+    @Test
+    fun `google workspace prefs keeps drive gmail and calendar independent and resolves userinfo`() = runTest {
+        GoogleWorkspacePrefs.clearAllTokens(context)
+        assertFalse(GoogleWorkspacePrefs.isServiceEnabled(context, GoogleServiceType.DRIVE))
+        assertFalse(GoogleWorkspacePrefs.isServiceEnabled(context, GoogleServiceType.GMAIL))
+        assertFalse(GoogleWorkspacePrefs.isServiceEnabled(context, GoogleServiceType.CALENDAR))
+
+        // Connect Gmail only: Drive and Calendar stay disconnected & disabled
+        GoogleWorkspacePrefs.saveToken(context, GoogleServiceType.GMAIL, "tok_gmail_only")
+        GoogleWorkspacePrefs.setServiceEnabled(context, GoogleServiceType.GMAIL, true)
+
+        assertFalse(GoogleWorkspacePrefs.isServiceEnabled(context, GoogleServiceType.DRIVE))
+        assertTrue(GoogleWorkspacePrefs.isServiceEnabled(context, GoogleServiceType.GMAIL))
+        assertFalse(GoogleWorkspacePrefs.isServiceEnabled(context, GoogleServiceType.CALENDAR))
+
+        GoogleWorkspaceService.http = mockHttpClient {
+            jsonResponse(200, """{"email":"owner.mg@gmail.com","email_verified":true}""")
+        }
+        val emailRes = GoogleWorkspaceService.fetchGoogleUserEmail("tok_gmail_only")
+        assertEquals("owner.mg@gmail.com", emailRes.getOrThrow())
+
+        GoogleWorkspacePrefs.clearAllTokens(context)
+        assertNull(GoogleWorkspacePrefs.getToken(context, GoogleServiceType.GMAIL))
+        assertFalse(GoogleWorkspacePrefs.isServiceEnabled(context, GoogleServiceType.GMAIL))
+        assertEquals("", GoogleWorkspacePrefs.getConnectedEmail(context))
     }
 
     private fun mockHttpClient(handler: (okhttp3.Request) -> Response): OkHttpClient =

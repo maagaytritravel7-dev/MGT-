@@ -24,6 +24,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.google.GoogleAuthRuntime
 import com.example.google.GoogleServiceType
 import com.example.google.rememberGoogleOAuthLauncher
 import com.example.ui.theme.*
@@ -87,7 +88,11 @@ fun GoogleServicesDashboardSection(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Google Services Hub", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = TextDark)
                         Text(
-                            text = if (anyConnected) "Connected: $googleEmail" else "Connect Drive, Gmail & Calendar independently",
+                            text = when {
+                                anyConnected && googleEmail.isNotBlank() -> "Connected: $googleEmail"
+                                anyConnected -> "Connected (verifying account email...)"
+                                else -> "Connect Drive, Gmail & Calendar independently"
+                            },
                             fontSize = 12.sp,
                             color = TextMuted
                         )
@@ -130,14 +135,20 @@ fun GoogleServicesDashboardSection(
         // CARD 1: GOOGLE DRIVE CARD
         ServiceIntegrationCard(
             title = "Google Drive",
-            subtitle = "Account: ${if (driveConnected) googleEmail else "Not connected"}",
+            subtitle = "Account: ${if (driveConnected) googleEmail.ifBlank { "Authorized" } else "Not connected"}",
             icon = Icons.Default.CloudDone,
             iconTint = BrandBlue,
             iconBg = CobaltSoft,
             connected = driveConnected,
-            enabled = driveEnabled,
+            enabled = driveConnected && driveEnabled,
             errorMessage = serviceErrors[GoogleServiceType.DRIVE],
-            onToggleEnabled = { viewModel.setServiceEnabled(GoogleServiceType.DRIVE, it) },
+            onToggleEnabled = { requested ->
+                if (!driveConnected && requested) {
+                    launchOAuth(listOf(GoogleServiceType.DRIVE))
+                } else {
+                    viewModel.setServiceEnabled(GoogleServiceType.DRIVE, requested)
+                }
+            },
             onConnectOrDisconnect = {
                 if (driveConnected) viewModel.disconnectService(GoogleServiceType.DRIVE)
                 else launchOAuth(listOf(GoogleServiceType.DRIVE))
@@ -199,14 +210,20 @@ fun GoogleServicesDashboardSection(
         // CARD 2: GMAIL CARD
         ServiceIntegrationCard(
             title = "Gmail",
-            subtitle = "Account: ${if (gmailConnected) googleEmail else "Not connected"}",
+            subtitle = "Account: ${if (gmailConnected) googleEmail.ifBlank { "Authorized" } else "Not connected"}",
             icon = Icons.Default.Email,
             iconTint = CrimsonRed,
             iconBg = CrimsonSoft,
             connected = gmailConnected,
-            enabled = gmailEnabled,
+            enabled = gmailConnected && gmailEnabled,
             errorMessage = serviceErrors[GoogleServiceType.GMAIL],
-            onToggleEnabled = { viewModel.setServiceEnabled(GoogleServiceType.GMAIL, it) },
+            onToggleEnabled = { requested ->
+                if (!gmailConnected && requested) {
+                    launchOAuth(listOf(GoogleServiceType.GMAIL))
+                } else {
+                    viewModel.setServiceEnabled(GoogleServiceType.GMAIL, requested)
+                }
+            },
             onConnectOrDisconnect = {
                 if (gmailConnected) viewModel.disconnectService(GoogleServiceType.GMAIL)
                 else launchOAuth(listOf(GoogleServiceType.GMAIL))
@@ -243,14 +260,24 @@ fun GoogleServicesDashboardSection(
         // CARD 3: GOOGLE CALENDAR CARD
         ServiceIntegrationCard(
             title = "Google Calendar",
-            subtitle = "Last Sync: ${formatTs(lastCalendarTime)}",
+            subtitle = if (calendarConnected) {
+                "Account: ${googleEmail.ifBlank { "Authorized" }} • Last Sync: ${formatTs(lastCalendarTime)}"
+            } else {
+                "Last Sync: ${formatTs(lastCalendarTime)}"
+            },
             icon = Icons.Default.EventAvailable,
             iconTint = EmeraldGreen,
             iconBg = EmeraldSoft,
             connected = calendarConnected,
-            enabled = calendarEnabled,
+            enabled = calendarConnected && calendarEnabled,
             errorMessage = serviceErrors[GoogleServiceType.CALENDAR],
-            onToggleEnabled = { viewModel.setServiceEnabled(GoogleServiceType.CALENDAR, it) },
+            onToggleEnabled = { requested ->
+                if (!calendarConnected && requested) {
+                    launchOAuth(listOf(GoogleServiceType.CALENDAR))
+                } else {
+                    viewModel.setServiceEnabled(GoogleServiceType.CALENDAR, requested)
+                }
+            },
             onConnectOrDisconnect = {
                 if (calendarConnected) viewModel.disconnectService(GoogleServiceType.CALENDAR)
                 else launchOAuth(listOf(GoogleServiceType.CALENDAR))
@@ -349,21 +376,38 @@ fun GoogleServicesDashboardSection(
     }
 
     if (showSetupGuideDialog) {
+        val runtimeSha1 = remember(context) { GoogleAuthRuntime.getAppSigningSha1(context) }
+        val resolvedWebClientId = remember(context) {
+            GoogleAuthRuntime.resolveWebClientId(context) ?: "Missing / Invalid default_web_client_id"
+        }
         AlertDialog(
             onDismissRequest = { showSetupGuideDialog = false },
-            title = { Text("Google Cloud & OAuth Setup") },
+            title = { Text("Google Cloud & OAuth Diagnostics") },
             text = {
                 LazyColumn(
-                    modifier = Modifier.heightIn(max = 360.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                    modifier = Modifier.heightIn(max = 380.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     item {
+                        Surface(
+                            color = CobaltSoft,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text("Runtime App Identity", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = BrandBlue)
+                                Text("Package: ${context.packageName}", fontSize = 11.sp, color = TextDark)
+                                Text("APK Signing SHA-1:\n$runtimeSha1", fontSize = 11.sp, color = TextDark)
+                                Text("Web Client ID:\n$resolvedWebClientId", fontSize = 11.sp, color = TextDark)
+                            }
+                        }
+                    }
+                    item {
                         Text(
-                            "1. Google Cloud Project: Enable Google Drive API v3, Gmail API, and Google Calendar API v3 in Google Cloud Console.\n\n" +
-                                "2. OAuth Consent Screen: Configure External/Internal app, add scopes drive.file, gmail.send, and calendar.events.\n\n" +
-                                "3. Android OAuth Client: Package name com.aistudio.mgtravels.app + SHA-1 fingerprint from keytool.\n\n" +
-                                "4. Windows OAuth Client: Create Desktop App OAuth client using loopback redirect http://127.0.0.1:<port>/callback.\n\n" +
-                                "5. API Restrictions & Production Verification: Restrict keys/clients by package & SHA-1. External production publishing with sensitive/restricted scopes (like gmail.send & calendar.events) requires Google OAuth app verification & privacy policy review.",
+                            "1. Google Cloud Project: Enable Google Drive API v3, Gmail API, and Google Calendar API v3.\n\n" +
+                                "2. Android OAuth Client: Register package ${context.packageName} and the exact SHA-1 shown above (required whenever APK is rebuilt with a new keystore).\n\n" +
+                                "3. OAuth Consent Screen & Scopes: Add drive.file, gmail.send, and calendar.events. While in Testing mode, add your Gmail address under Test Users.\n\n" +
+                                "4. Web Client ID: Ensure the Web Application OAuth client belongs to the same Cloud project as default_web_client_id.",
                             fontSize = 12.sp,
                             color = TextBody
                         )
@@ -447,7 +491,15 @@ private fun ServiceIntegrationCard(
 
             content()
 
-            Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                if (connected) {
+                    TextButton(onClick = onReconnect) {
+                        Text("Reconnect", color = BrandBlue, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
                 TextButton(onClick = onConnectOrDisconnect) {
                     Text(
                         text = if (connected) "Disconnect $title" else "Connect $title",

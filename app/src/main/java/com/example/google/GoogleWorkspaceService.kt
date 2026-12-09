@@ -1,5 +1,6 @@
 package com.example.google
 
+import android.accounts.Account
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -130,7 +131,10 @@ object GoogleWorkspacePrefs {
 
     fun clearAllTokens(context: Context) {
         val ed = prefs(context).edit()
-        GoogleServiceType.entries.forEach { ed.remove("enc_token_${it.name}") }
+        GoogleServiceType.entries.forEach {
+            ed.remove("enc_token_${it.name}")
+            ed.putBoolean("enabled_${it.name}", false)
+        }
         ed.remove("connected_email")
         ed.apply()
     }
@@ -139,8 +143,10 @@ object GoogleWorkspacePrefs {
         prefs(context).edit().putBoolean("enabled_${service.name}", enabled).apply()
     }
 
-    fun isServiceEnabled(context: Context, service: GoogleServiceType): Boolean =
-        prefs(context).getBoolean("enabled_${service.name}", true)
+    fun isServiceEnabled(context: Context, service: GoogleServiceType): Boolean {
+        val hasToken = !getToken(context, service).isNullOrBlank()
+        return hasToken && prefs(context).getBoolean("enabled_${service.name}", true)
+    }
 
     fun saveConnectedEmail(context: Context, email: String) {
         prefs(context).edit().putString("connected_email", email).apply()
@@ -192,11 +198,34 @@ object GoogleWorkspaceService {
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    fun buildAuthRequest(services: Collection<GoogleServiceType> = GoogleServiceType.entries): AuthorizationRequest {
+    internal var userInfoUrl = "https://www.googleapis.com/oauth2/v3/userinfo"
+
+    fun buildAuthRequest(
+        services: Collection<GoogleServiceType> = GoogleServiceType.entries,
+        accountEmail: String? = null
+    ): AuthorizationRequest {
         val scopes = services.ifEmpty { GoogleServiceType.entries }.map { Scope(it.scope) }
         return AuthorizationRequest.builder()
             .setRequestedScopes(scopes)
+            .apply {
+                if (!accountEmail.isNullOrBlank()) {
+                    setAccount(Account(accountEmail, "com.google"))
+                }
+            }
             .build()
+    }
+
+    suspend fun fetchGoogleUserEmail(accessToken: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url(userInfoUrl)
+                .addHeader("Authorization", "Bearer $accessToken")
+                .get()
+                .build()
+            executeMapped(GoogleServiceType.DRIVE, req) { _, body ->
+                JSONObject(body).optString("email").orEmpty()
+            }
+        }
     }
 
     fun wasEmailAlreadySent(idempotencyKey: String): Boolean =

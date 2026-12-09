@@ -499,12 +499,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setAutoSync(enabled: Boolean) { _autoSyncEnabled.value = enabled }
     fun setRemindersEnabled(enabled: Boolean) { _remindersEnabled.value = enabled }
 
-    fun setServiceEnabled(service: com.example.google.GoogleServiceType, enabled: Boolean) {
-        com.example.google.GoogleWorkspacePrefs.setServiceEnabled(getApplication(), service, enabled)
+    private fun tokenForService(service: com.example.google.GoogleServiceType): String? = when (service) {
+        com.example.google.GoogleServiceType.DRIVE -> _driveToken.value
+        com.example.google.GoogleServiceType.GMAIL -> _gmailToken.value
+        com.example.google.GoogleServiceType.CALENDAR -> _calendarToken.value
+    }
+
+    private fun saveServiceToken(service: com.example.google.GoogleServiceType, token: String?) {
+        com.example.google.GoogleWorkspacePrefs.saveToken(getApplication(), service, token)
         when (service) {
-            com.example.google.GoogleServiceType.DRIVE -> _driveEnabled.value = enabled
-            com.example.google.GoogleServiceType.GMAIL -> _gmailEnabled.value = enabled
-            com.example.google.GoogleServiceType.CALENDAR -> _calendarEnabled.value = enabled
+            com.example.google.GoogleServiceType.DRIVE -> _driveToken.value = token
+            com.example.google.GoogleServiceType.GMAIL -> _gmailToken.value = token
+            com.example.google.GoogleServiceType.CALENDAR -> _calendarToken.value = token
+        }
+    }
+
+    fun setServiceEnabled(service: com.example.google.GoogleServiceType, enabled: Boolean) {
+        val hasToken = !tokenForService(service).isNullOrBlank()
+        val effective = enabled && hasToken
+        com.example.google.GoogleWorkspacePrefs.setServiceEnabled(getApplication(), service, effective)
+        when (service) {
+            com.example.google.GoogleServiceType.DRIVE -> _driveEnabled.value = effective
+            com.example.google.GoogleServiceType.GMAIL -> _gmailEnabled.value = effective
+            com.example.google.GoogleServiceType.CALENDAR -> _calendarEnabled.value = effective
         }
     }
 
@@ -525,13 +542,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         onGoogleServicesAuthorized(com.example.google.GoogleServiceType.entries, accessToken)
     }
 
-    fun onGoogleServicesAuthorized(services: List<com.example.google.GoogleServiceType>, accessToken: String) {
+    fun reportServiceAuthError(services: List<com.example.google.GoogleServiceType>, message: String) {
+        val target = services.ifEmpty { com.example.google.GoogleServiceType.entries.toList() }
+        _serviceErrors.update { current ->
+            target.fold(current) { acc, svc -> acc + (svc to message) }
+        }
+        _statusBanner.value = message
+    }
+
+    fun onGoogleServicesAuthorized(
+        services: List<com.example.google.GoogleServiceType>,
+        accessToken: String,
+        accountEmail: String? = null
+    ) {
+        val cleanEmail = accountEmail?.trim().orEmpty()
+        if (cleanEmail.isNotBlank()) {
+            _connectedGoogleEmail.value = cleanEmail
+            com.example.google.GoogleWorkspacePrefs.saveConnectedEmail(getApplication(), cleanEmail)
+        }
+
         services.forEach { svc ->
-            com.example.google.GoogleWorkspacePrefs.saveToken(getApplication(), svc, accessToken)
+            saveServiceToken(svc, accessToken)
+            com.example.google.GoogleWorkspacePrefs.setServiceEnabled(getApplication(), svc, true)
             when (svc) {
-                com.example.google.GoogleServiceType.DRIVE -> _driveToken.value = accessToken
-                com.example.google.GoogleServiceType.GMAIL -> _gmailToken.value = accessToken
-                com.example.google.GoogleServiceType.CALENDAR -> _calendarToken.value = accessToken
+                com.example.google.GoogleServiceType.DRIVE -> _driveEnabled.value = true
+                com.example.google.GoogleServiceType.GMAIL -> _gmailEnabled.value = true
+                com.example.google.GoogleServiceType.CALENDAR -> _calendarEnabled.value = true
             }
             _serviceErrors.update { it - svc }
         }
@@ -560,6 +596,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }.onFailure { err ->
                     handleGoogleFailure(com.example.google.GoogleServiceType.DRIVE, "Folder Setup", err)
                 }
+            } else if (_connectedGoogleEmail.value.isBlank()) {
+                com.example.google.GoogleWorkspaceService.fetchGoogleUserEmail(accessToken)
+                    .onSuccess { email ->
+                        if (email.isNotBlank()) {
+                            _connectedGoogleEmail.value = email
+                            com.example.google.GoogleWorkspacePrefs.saveConnectedEmail(getApplication(), email)
+                        }
+                    }
             }
             _googleBusy.value = false
             val names = services.joinToString(", ") { it.displayName }
@@ -569,27 +613,89 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun disconnectService(service: com.example.google.GoogleServiceType) {
-        com.example.google.GoogleWorkspacePrefs.saveToken(getApplication(), service, null)
+        val oldToken = tokenForService(service)
+        saveServiceToken(service, null)
+        com.example.google.GoogleWorkspacePrefs.setServiceEnabled(getApplication(), service, false)
         when (service) {
             com.example.google.GoogleServiceType.DRIVE -> {
-                _driveToken.value = null
+                _driveEnabled.value = false
                 _googleDriveFolderReady.value = false
             }
-            com.example.google.GoogleServiceType.GMAIL -> _gmailToken.value = null
-            com.example.google.GoogleServiceType.CALENDAR -> _calendarToken.value = null
+            com.example.google.GoogleServiceType.GMAIL -> _gmailEnabled.value = false
+            com.example.google.GoogleServiceType.CALENDAR -> _calendarEnabled.value = false
         }
         _serviceErrors.update { it - service }
+
+        val remainingTokens = listOfNotNull(_driveToken.value, _gmailToken.value, _calendarToken.value)
+        val noServicesConnected = remainingTokens.isEmpty()
+        if (noServicesConnected) {
+            _connectedGoogleEmail.value = ""
+            com.example.google.GoogleWorkspacePrefs.saveConnectedEmail(getApplication(), "")
+        }
+
+        viewModelScope.launch {
+            if (!oldToken.isNullOrBlank() && oldToken !in remainingTokens) {
+                com.example.google.GoogleAuthRuntime.clearPlayServicesTokenBestEffort(getApplication(), oldToken)
+            }
+            if (noServicesConnected) {
+                com.example.google.GoogleAuthRuntime.clearCredentialState(getApplication())
+            }
+        }
         _statusBanner.value = "${service.displayName} disconnected"
     }
 
     fun disconnectGoogleWorkspace() {
+        val tokensToClear = listOfNotNull(_driveToken.value, _gmailToken.value, _calendarToken.value).distinct()
         com.example.google.GoogleWorkspacePrefs.clearAllTokens(getApplication())
         _driveToken.value = null
         _gmailToken.value = null
         _calendarToken.value = null
+        _driveEnabled.value = false
+        _gmailEnabled.value = false
+        _calendarEnabled.value = false
+        _connectedGoogleEmail.value = ""
         _googleDriveFolderReady.value = false
         _serviceErrors.value = emptyMap()
+        viewModelScope.launch {
+            tokensToClear.forEach { tok ->
+                com.example.google.GoogleAuthRuntime.clearPlayServicesTokenBestEffort(getApplication(), tok)
+            }
+            com.example.google.GoogleAuthRuntime.clearCredentialState(getApplication())
+        }
         _statusBanner.value = "Google Workspace disconnected"
+    }
+
+    private suspend fun <T> executeWithTokenRefresh(
+        service: com.example.google.GoogleServiceType,
+        block: suspend (accessToken: String) -> Result<T>
+    ): Result<T> {
+        val currentToken = tokenForService(service)
+            ?: return Result.failure(
+                com.example.google.GoogleApiException(
+                    service = service,
+                    statusCode = 401,
+                    errorKind = com.example.google.GoogleApiErrorKind.AUTH_EXPIRED,
+                    message = "${service.displayName} is disconnected. Tap Connect."
+                )
+            )
+        val firstResult = block(currentToken)
+        val apiErr = firstResult.exceptionOrNull() as? com.example.google.GoogleApiException
+        if (apiErr?.errorKind == com.example.google.GoogleApiErrorKind.AUTH_EXPIRED) {
+            val email = _connectedGoogleEmail.value.ifBlank { null }
+            val refreshed = com.example.google.GoogleAuthRuntime.trySilentTokenRefresh(
+                context = getApplication(),
+                service = service,
+                expiredToken = currentToken,
+                accountEmail = email
+            )
+            val freshToken = refreshed.getOrNull()
+            if (!freshToken.isNullOrBlank()) {
+                saveServiceToken(service, freshToken)
+                _serviceErrors.update { it - service }
+                return block(freshToken)
+            }
+        }
+        return firstResult
     }
 
     private suspend fun triggerAutoGoogleSyncForBooking(booking: BookingEntity, isCancel: Boolean) {
@@ -629,12 +735,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             } else {
                 if (isCancel) {
-                    val res = com.example.google.GoogleWorkspaceService.cancelOrDeleteBookingCalendarEvent(
-                        accessToken = calToken,
-                        booking = booking,
-                        deleteEvent = _calendarDeleteOnCancel.value,
-                        reminderMinutes = _calendarReminderMinutes.value
-                    )
+                    val res = executeWithTokenRefresh(com.example.google.GoogleServiceType.CALENDAR) { freshTok ->
+                        com.example.google.GoogleWorkspaceService.cancelOrDeleteBookingCalendarEvent(
+                            accessToken = freshTok,
+                            booking = booking,
+                            deleteEvent = _calendarDeleteOnCancel.value,
+                            reminderMinutes = _calendarReminderMinutes.value
+                        )
+                    }
                     res.onSuccess { newId ->
                         repo.updateBooking(booking.copy(googleCalendarEventId = newId))
                         markCalendarSynced("Cancel ${booking.id}", if (_calendarDeleteOnCancel.value) "Event deleted" else "Event marked cancelled")
@@ -687,14 +795,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val segments = listOf("MG TRAVELS", "Booking Records", loc.year, loc.monthName)
-        val res = com.example.google.GoogleWorkspaceService.uploadOrUpdateDriveFile(
-            accessToken = token,
-            folderSegments = segments,
-            fileName = loc.fileName,
-            mimeType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            bytes = xlsxFile.readBytes(),
-            updateExistingByName = true
-        )
+        val res = executeWithTokenRefresh(com.example.google.GoogleServiceType.DRIVE) { freshTok ->
+            com.example.google.GoogleWorkspaceService.uploadOrUpdateDriveFile(
+                accessToken = freshTok,
+                folderSegments = segments,
+                fileName = loc.fileName,
+                mimeType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                bytes = xlsxFile.readBytes(),
+                updateExistingByName = true
+            )
+        }
         res.onSuccess {
             val now = System.currentTimeMillis()
             _lastExcelUploadTime.value = now
@@ -777,12 +887,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun syncBookingToGoogleCalendarInternal(booking: BookingEntity, quiet: Boolean): Boolean {
-        val token = _calendarToken.value ?: return false
-        val res = com.example.google.GoogleWorkspaceService.upsertBookingCalendarEvent(
-            accessToken = token,
-            booking = booking,
-            reminderMinutes = _calendarReminderMinutes.value
-        )
+        if (_calendarToken.value.isNullOrBlank()) return false
+        val res = executeWithTokenRefresh(com.example.google.GoogleServiceType.CALENDAR) { freshTok ->
+            com.example.google.GoogleWorkspaceService.upsertBookingCalendarEvent(
+                accessToken = freshTok,
+                booking = booking,
+                reminderMinutes = _calendarReminderMinutes.value
+            )
+        }
         return res.fold(
             onSuccess = { eventId ->
                 repo.updateBooking(booking.copy(googleCalendarEventId = eventId, updatedAt = System.currentTimeMillis()))
@@ -834,14 +946,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _googleBusy.value = true
             _emailStatus.value = "Sending"
             _lastEmailError.value = null
-            val res = com.example.google.GoogleWorkspaceService.sendGmailMessage(
-                accessToken = token,
-                toEmail = toEmail,
-                subject = subject,
-                bodyText = bodyText,
-                attachmentFile = attachmentFile,
-                idempotencyKey = idempotencyKey
-            )
+            val res = executeWithTokenRefresh(com.example.google.GoogleServiceType.GMAIL) { freshTok ->
+                com.example.google.GoogleWorkspaceService.sendGmailMessage(
+                    accessToken = freshTok,
+                    toEmail = toEmail,
+                    subject = subject,
+                    bodyText = bodyText,
+                    attachmentFile = attachmentFile,
+                    idempotencyKey = idempotencyKey
+                )
+            }
             _googleBusy.value = false
             res.onSuccess {
                 _emailStatus.value = "Sent"
@@ -882,14 +996,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 listOf("MG TRAVELS", subfolder)
             }
-            val res = com.example.google.GoogleWorkspaceService.uploadOrUpdateDriveFile(
-                accessToken = token,
-                folderSegments = segments,
-                fileName = file.name,
-                mimeType = mimeType,
-                bytes = file.readBytes(),
-                updateExistingByName = true
-            )
+            val res = executeWithTokenRefresh(com.example.google.GoogleServiceType.DRIVE) { freshTok ->
+                com.example.google.GoogleWorkspaceService.uploadOrUpdateDriveFile(
+                    accessToken = freshTok,
+                    folderSegments = segments,
+                    fileName = file.name,
+                    mimeType = mimeType,
+                    bytes = file.readBytes(),
+                    updateExistingByName = true
+                )
+            }
             _googleBusy.value = false
             res.onSuccess {
                 val now = System.currentTimeMillis()
@@ -916,12 +1032,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val apiErr = err as? com.example.google.GoogleApiException
         val msg = err.localizedMessage ?: "${service.displayName} error"
         if (apiErr?.errorKind == com.example.google.GoogleApiErrorKind.AUTH_EXPIRED) {
-            com.example.google.GoogleWorkspacePrefs.saveToken(getApplication(), service, null)
-            when (service) {
-                com.example.google.GoogleServiceType.DRIVE -> _driveToken.value = null
-                com.example.google.GoogleServiceType.GMAIL -> _gmailToken.value = null
-                com.example.google.GoogleServiceType.CALENDAR -> _calendarToken.value = null
-            }
+            saveServiceToken(service, null)
+            setServiceEnabled(service, false)
         }
         _serviceErrors.update { it + (service to msg) }
         repo.insertSyncLog(
@@ -992,14 +1104,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 var driveId = ""
                 var statusMsg = "Verified Local AES-256-GCM"
                 if (!token.isNullOrBlank() && _driveEnabled.value) {
-                    val upload = com.example.google.GoogleWorkspaceService.uploadOrUpdateDriveFile(
-                        accessToken = token,
-                        folderSegments = listOf("MG TRAVELS", "Backup", "$tier Backup"),
-                        fileName = fileName,
-                        mimeType = "application/octet-stream",
-                        bytes = encryptedBytes,
-                        updateExistingByName = false
-                    )
+                    val upload = executeWithTokenRefresh(com.example.google.GoogleServiceType.DRIVE) { freshTok ->
+                        com.example.google.GoogleWorkspaceService.uploadOrUpdateDriveFile(
+                            accessToken = freshTok,
+                            folderSegments = listOf("MG TRAVELS", "Backup", "$tier Backup"),
+                            fileName = fileName,
+                            mimeType = "application/octet-stream",
+                            bytes = encryptedBytes,
+                            updateExistingByName = false
+                        )
+                    }
                     upload.onSuccess { id ->
                         driveId = id
                         statusMsg = "Drive Verified ($tier)"
@@ -1068,10 +1182,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val encryptedBytes = when {
                     backupFile.exists() -> backupFile.readBytes()
                     chosen.driveFileId.isNotBlank() && !_driveToken.value.isNullOrBlank() -> {
-                        com.example.google.GoogleWorkspaceService.downloadDriveFileBytes(
-                            _driveToken.value!!,
-                            chosen.driveFileId
-                        ).getOrNull()
+                        executeWithTokenRefresh(com.example.google.GoogleServiceType.DRIVE) { freshTok ->
+                            com.example.google.GoogleWorkspaceService.downloadDriveFileBytes(
+                                freshTok,
+                                chosen.driveFileId
+                            )
+                        }.getOrNull()
                     }
                     else -> null
                 }
