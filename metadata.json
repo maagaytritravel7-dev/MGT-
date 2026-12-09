@@ -1,0 +1,6 @@
+{
+  "name": "MG Travels",
+  "description": "MG Travels Car Booking Management System with AKKU AI Assistant",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
